@@ -1,0 +1,393 @@
+name: Build WSL Portable (x64)
+
+on:
+  push:
+    branches: [master, main]
+    paths:
+      - 'src/portable/**'
+      - 'src/linux/**'
+      - 'src/shared/**'
+      - 'tools/portable/**'
+      - '.github/workflows/build-portable.yml'
+      - 'packages.config'
+  pull_request:
+    paths:
+      - 'src/portable/**'
+      - 'src/linux/**'
+      - 'src/shared/**'
+      - 'tools/portable/**'
+      - '.github/workflows/build-portable.yml'
+      - 'packages.config'
+  workflow_dispatch:
+    inputs:
+      zstd_level:
+        description: 'zstd compression level for PE overlay (1-19)'
+        required: false
+        default: '19'
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-assets:
+    name: Build Linux initrds, Alpine VHDX & POSIX tests (Ubuntu)
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Linux cross-build & image tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang lld llvm e2fsprogs qemu-utils zstd ninja-build cmake
+
+      - name: Cache downloaded NuGet & Alpine assets
+        uses: actions/cache@v4
+        with:
+          path: build/portable/cache/downloads
+          key: portable-downloads-${{ hashFiles('packages.config', 'CMakeLists.txt', 'tools/portable/fetch_assets.py') }}
+
+      - name: Fetch kernel, LinuxSdk, headers & Alpine minirootfs
+        run: python3 tools/portable/fetch_assets.py
+
+      - name: Generate Localization.h
+        run: python3 tools/portable/gen_localization.py
+
+      - name: Cross-compile upstream src/linux/init & pack initrd.img
+        run: python3 tools/portable/build_initrd.py
+
+      - name: Cross-compile zero-admin portable_init & pack initrd-portable.img
+        run: python3 tools/portable/build_portable_initrd.py
+
+      - name: Build & verify pre-formatted Alpine ext4.vhdx
+        run: python3 tools/portable/build_alpine_vhdx.py
+
+      - name: Run POSIX host-native unit tests
+        run: python3 tools/portable/build.py --test-only
+
+      - name: Inspect built assets
+        run: |
+          ls -lh build/portable/assets/
+          sha256sum build/portable/assets/*
+
+      - name: Upload portable runtime assets
+        uses: actions/upload-artifact@v4
+        with:
+          name: portable-assets-x64
+          path: |
+            build/portable/assets/kernel
+            build/portable/assets/initrd.img
+            build/portable/assets/initrd-portable.img
+            build/portable/assets/alpine-ext4.vhdx
+          retention-days: 7
+
+  build-qemu-win:
+    name: Build slim headless Windows QEMU x86_64 (WHPX + TCG)
+    runs-on: windows-2025
+    env:
+      QEMU_VERSION: '11.2.0'
+      QEMU_SHA256: 'baae6eac4a6dbeffaff194e23f0fe7f72514480071bb2d0f0e9b70c3b4aaded5'
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Restore cached slim Windows QEMU build
+        id: qemu-cache
+        uses: actions/cache@v4
+        with:
+          path: build/portable/qemu-slim
+          key: portable-qemu-win-x64-v11.2.0-ucrt64-slim-v1
+
+      - name: Setup MSYS2 UCRT64 toolchain
+        if: steps.qemu-cache.outputs.cache-hit != 'true'
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: false
+          install: >-
+            bison
+            diffutils
+            flex
+            git
+            make
+            tar
+            xz
+            zstd
+            mingw-w64-ucrt-x86_64-toolchain
+            mingw-w64-ucrt-x86_64-meson
+            mingw-w64-ucrt-x86_64-ninja
+            mingw-w64-ucrt-x86_64-pkgconf
+            mingw-w64-ucrt-x86_64-python
+            mingw-w64-ucrt-x86_64-glib2
+            mingw-w64-ucrt-x86_64-libslirp
+            mingw-w64-ucrt-x86_64-zlib
+            mingw-w64-ucrt-x86_64-pcre2
+            mingw-w64-ucrt-x86_64-gettext-runtime
+            mingw-w64-ucrt-x86_64-libiconv
+
+      - name: Configure & compile minimal headless qemu-system-x86_64.exe
+        if: steps.qemu-cache.outputs.cache-hit != 'true'
+        shell: msys2 {0}
+        run: |
+          set -euo pipefail
+          REPO_ROOT="$(pwd)"
+          WORK="${RUNNER_TEMP}/qemu-slim-build"
+          rm -rf "${WORK}"
+          mkdir -p "${WORK}"
+          cd "${WORK}"
+
+          SRC_DIR="${WORK}/qemu-${QEMU_VERSION}"
+          TARBALL="${WORK}/qemu-${QEMU_VERSION}.tar.xz"
+          if curl -fsSL --retry 3 -o "${TARBALL}" "https://download.qemu.org/qemu-${QEMU_VERSION}.tar.xz"; then
+            echo "${QEMU_SHA256}  ${TARBALL}" | sha256sum -c -
+            tar -xf "${TARBALL}" || true
+          else
+            echo "::warning::download.qemu.org unreachable; cloning v${QEMU_VERSION} from GitHub"
+            git clone --depth 1 --branch "v${QEMU_VERSION}" https://github.com/qemu/qemu.git "${SRC_DIR}"
+          fi
+
+          COMMON_FLAGS=(
+            --target-list=x86_64-softmmu
+            --without-default-features
+            --enable-system
+            --enable-whpx
+            --enable-tcg
+            --enable-slirp
+            --enable-vhdx
+            --disable-pixman
+            --disable-gio
+            --disable-modules
+            --disable-plugins
+            --audio-drv-list=
+            --enable-strip
+          )
+
+          BUILD_MODE="static"
+          mkdir -p "${WORK}/build-static"
+          cd "${WORK}/build-static"
+          if "${SRC_DIR}/configure" "${COMMON_FLAGS[@]}" --static --disable-pie \
+             && ninja -j"$(nproc)" qemu-system-x86_64.exe; then
+            EXE_BUILT="${WORK}/build-static/qemu-system-x86_64.exe"
+          else
+            echo "::warning::Static MSYS2 QEMU build failed; falling back to minimal 7-DLL slim build"
+            BUILD_MODE="dynamic-slim"
+            mkdir -p "${WORK}/build-dyn"
+            cd "${WORK}/build-dyn"
+            "${SRC_DIR}/configure" "${COMMON_FLAGS[@]}" --extra-ldflags="-static-libgcc"
+            ninja -j"$(nproc)" qemu-system-x86_64.exe
+            EXE_BUILT="${WORK}/build-dyn/qemu-system-x86_64.exe"
+          fi
+
+          strip --strip-all "${EXE_BUILT}" || true
+
+          STAGE="${WORK}/stage-raw"
+          mkdir -p "${STAGE}"
+          cp -f "${EXE_BUILT}" "${STAGE}/qemu-system-x86_64.exe"
+          cp -f "${SRC_DIR}/pc-bios/bios-256k.bin" "${STAGE}/bios-256k.bin"
+          cp -f "${SRC_DIR}/pc-bios/linuxboot_dma.bin" "${STAGE}/linuxboot_dma.bin"
+
+          # Make /ucrt64/bin DLLs available only if dynamic fallback was used, then let
+          # fetch_qemu.py walk exact PE32+ imports so zero unused DLLs are ever staged.
+          if [ "${BUILD_MODE}" = "dynamic-slim" ]; then
+            mkdir -p "${STAGE}/bin"
+            cp -f /ucrt64/bin/*.dll "${STAGE}/bin/"
+          fi
+
+          OUT_DIR="${REPO_ROOT}/build/portable/qemu-slim"
+          rm -rf "${OUT_DIR}"
+          python3 "${REPO_ROOT}/tools/portable/fetch_qemu.py" \
+            --qemu-dir "${STAGE}" \
+            --out-dir "${OUT_DIR}" \
+            --level 19
+          ls -lh "${OUT_DIR}"
+
+      - name: Verify staged slim Windows QEMU runtime
+        shell: pwsh
+        run: |
+          python tools/portable/fetch_qemu.py `
+            --qemu-dir build/portable/qemu-slim `
+            --out-dir build/portable/qemu-verified `
+            --level 19
+          Get-ChildItem build/portable/qemu-verified
+          Write-Host "=== Smoke test slim qemu-system-x86_64.exe ==="
+          & build/portable/qemu-verified/qemu-system-x86_64.exe --version
+          if ($LASTEXITCODE -ne 0) { throw "qemu-system-x86_64.exe --version failed ($LASTEXITCODE)" }
+          $accels = & build/portable/qemu-verified/qemu-system-x86_64.exe -accel help
+          $accels | Write-Host
+          if (-not ($accels -match "whpx") -or -not ($accels -match "tcg")) {
+            throw "Expected both whpx and tcg accelerators in slim QEMU build!"
+          }
+
+      - name: Upload slim Windows QEMU runtime artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: portable-qemu-win-x64
+          path: build/portable/qemu-slim
+          retention-days: 7
+
+  build-windows:
+    name: Build & pack wsl-portable.exe (Windows MSVC x64)
+    runs-on: windows-2025
+    needs: [build-assets, build-qemu-win]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install Python zstandard (fallback for pack_exe.py)
+        run: python -m pip install --upgrade zstandard
+
+      - name: Download runtime assets
+        uses: actions/download-artifact@v4
+        with:
+          name: portable-assets-x64
+          path: build/portable/assets
+
+      - name: Download slim Windows QEMU runtime
+        uses: actions/download-artifact@v4
+        with:
+          name: portable-qemu-win-x64
+          path: build/portable/qemu-slim
+
+      - name: Stage & verify QEMU runtime into assets/qemu
+        shell: pwsh
+        run: |
+          python tools/portable/fetch_qemu.py `
+            --qemu-dir build/portable/qemu-slim `
+            --out-dir build/portable/assets/qemu `
+            --level "${{ inputs.zstd_level || '19' }}"
+
+      - name: Configure CMake (MSVC x64)
+        shell: pwsh
+        run: |
+          cmake -S src/portable -B build/portable/msvc -A x64 `
+            -DCMAKE_BUILD_TYPE=Release `
+            -DWSL_PORTABLE_BUILD_TESTS=ON
+
+      - name: Build wsl-portable & Windows unit tests (Release)
+        shell: pwsh
+        run: cmake --build build/portable/msvc --config Release --parallel
+
+      - name: Run Windows-native unit tests
+        shell: pwsh
+        run: ctest --test-dir build/portable/msvc -C Release --output-on-failure
+
+      - name: Locate unpacked wsl-portable.exe & verify MSVC imports
+        id: locate
+        shell: pwsh
+        run: |
+          $candidates = @(
+            "build\portable\msvc\Release\wsl-portable.exe",
+            "build\portable\msvc\bin\Release\wsl-portable.exe",
+            "build\portable\msvc\cli\Release\wsl-portable.exe"
+          )
+          $exe = $candidates | Where-Object { Test-Path $_ } | Select-Object -First 1
+          if (-not $exe) {
+            $exe = (Get-ChildItem -Path build\portable\msvc -Recurse -Filter wsl-portable.exe | Select-Object -First 1).FullName
+          }
+          if (-not $exe) {
+            throw "Could not find built wsl-portable.exe under build\portable\msvc"
+          }
+          Write-Host "Found unpacked binary: $exe"
+          Copy-Item $exe "build\portable\wsl-portable-unpacked.exe" -Force
+          $pdb = [System.IO.Path]::ChangeExtension($exe, ".pdb")
+          if (Test-Path $pdb) {
+            Copy-Item $pdb "build\portable\wsl-portable-unpacked.pdb" -Force
+          }
+
+          # Verify no VCRUNTIME/MSVCP redistributable DLL dependencies
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          if (Test-Path $vswhere) {
+            $vsPath = & $vswhere -latest -property installationPath
+            $dumpbin = Get-ChildItem -Path "$vsPath\VC\Tools\MSVC" -Recurse -Filter dumpbin.exe |
+              Where-Object { $_.FullName -like "*Hostx64\x64\dumpbin.exe" } |
+              Select-Object -First 1
+            if ($dumpbin) {
+              $imports = & $dumpbin.FullName /DEPENDENTS "build\portable\wsl-portable-unpacked.exe"
+              $imports | Write-Host
+              $bad = $imports | Select-String -Pattern "VCRUNTIME|MSVCP|libstdc\+\+|libgcc|libwinpthread" -CaseSensitive:$false
+              if ($bad) {
+                throw "Unexpected non-inbox redistributable DLL import detected: $bad"
+              }
+            }
+          }
+
+      - name: Pack self-contained zero-admin wsl-portable.exe
+        shell: pwsh
+        run: |
+          $level = "${{ inputs.zstd_level || '19' }}"
+          python tools/portable/pack_exe.py `
+            --exe build/portable/wsl-portable-unpacked.exe `
+            --out build/portable/wsl-portable.exe `
+            --kernel build/portable/assets/kernel `
+            --initrd build/portable/assets/initrd.img `
+            --portable-initrd build/portable/assets/initrd-portable.img `
+            --qemu-dir build/portable/assets/qemu `
+            --vhdx build/portable/assets/alpine-ext4.vhdx `
+            --level $level
+          python tools/portable/pack_exe.py --verify build/portable/wsl-portable.exe
+
+      - name: Run Windows CLI & zero-admin extraction smoke tests
+        shell: pwsh
+        run: |
+          $exe = Resolve-Path "build\portable\wsl-portable.exe"
+          $dataDir = Join-Path $env:RUNNER_TEMP "wsl-portable-smoke"
+          if (Test-Path $dataDir) { Remove-Item $dataDir -Recurse -Force }
+
+          Write-Host "=== --version ==="
+          & $exe --version
+          if ($LASTEXITCODE -ne 0) { throw "--version failed with exit code $LASTEXITCODE" }
+
+          Write-Host "=== --help ==="
+          & $exe --help
+          if ($LASTEXITCODE -ne 0) { throw "--help failed with exit code $LASTEXITCODE" }
+
+          Write-Host "=== --extract-only ==="
+          & $exe --extract-only --data-dir $dataDir
+          if ($LASTEXITCODE -ne 0) { throw "--extract-only failed with exit code $LASTEXITCODE" }
+
+          foreach ($rel in @(
+            "runtime\kernel",
+            "runtime\initrd.img",
+            "runtime\initrd-portable.img",
+            "runtime\qemu\qemu-system-x86_64.exe",
+            "runtime\qemu\bios-256k.bin",
+            "runtime\qemu\linuxboot_dma.bin",
+            "distros\default\ext4.vhdx"
+          )) {
+            $full = Join-Path $dataDir $rel
+            if (-not (Test-Path $full)) {
+              throw "Expected extracted asset missing: $full"
+            }
+            $len = (Get-Item $full).Length
+            Write-Host "Verified extracted $rel ($len bytes)"
+          }
+
+          Write-Host "=== --list ==="
+          & $exe --list --data-dir $dataDir
+          if ($LASTEXITCODE -ne 0) { throw "--list failed with exit code $LASTEXITCODE" }
+
+          Write-Host "=== --status ==="
+          & $exe --status --data-dir $dataDir
+          if ($LASTEXITCODE -ne 0) { throw "--status failed with exit code $LASTEXITCODE" }
+
+      - name: Upload wsl-portable.exe artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: wsl-portable-x64
+          path: |
+            build/portable/wsl-portable.exe
+            build/portable/wsl-portable-unpacked.exe
+            build/portable/wsl-portable-unpacked.pdb
+          if-no-files-found: ignore
+          retention-days: 30

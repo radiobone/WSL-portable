@@ -1,0 +1,40 @@
+// Copyright (c) Microsoft Corporation. All rights reserved.
+// Licensed under the MIT License.
+
+#pragma code_page(65001)
+
+// Application icon (resource ID 1) — resolved via /I <repo_root> in both zig rc and MSVC rc.exe
+1 ICON "Images/wsl.ico"
+
+// Embedded UTF-8 + longPathAware + asInvoker Win32 manifest (RT_MANIFEST = 24)
+1 24 "wsl-portable.manifest"
+
+// Version metadata (VS_VERSION_INFO = 1)
+1 VERSIONINFO
+ FILEVERSION 2,6,0,0
+ PRODUCTVERSION 2,6,0,0
+ FILEFLAGSMASK 0x3fL
+ FILEFLAGS 0x0L
+ FILEOS 0x40004L
+ FILETYPE 0x1L
+ FILESUBTYPE 0x0L
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904b0"
+        BEGIN
+            VALUE "CompanyName", "WSL Portable"
+            VALUE "FileDescription", "WSL Portable (Self-Contained WSL2)"
+            VALUE "FileVersion", "2.6.0.0"
+            VALUE "InternalName", "wsl-portable"
+            VALUE "LegalCopyright", "Copyright (c) Microsoft Corporation. Licensed under the MIT License."
+            VALUE "OriginalFilename", "wsl-portable.exe"
+            VALUE "ProductName", "WSL Portable"
+            VALUE "ProductVersion", "2.6.0.0"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0409, 1200
+    END
+END
